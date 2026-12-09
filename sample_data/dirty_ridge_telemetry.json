@@ -1,0 +1,102 @@
+{
+  "reference_time_utc": "2026-06-15T06:30:00Z",
+  "sites": [
+    {
+      "site_id": "SITE-DL-01",
+      "site_name": "Cangshan East Ridge",
+      "ridge_zone": "dali_cangshan",
+      "terrain_type": "ridge_soaring",
+      "aspect_bucket": "E",
+      "launch_azimuth_deg": 85.0,
+      "elevation_m": 2480.0,
+      "min_wing_rating": "EN-A",
+      "wind_speed_ms": 5.4,
+      "wind_dir_deg": 90.0,
+      "thermal_lift_ms": 2.8,
+      "lapse_rate_c_km": 7.1,
+      "turbulence_idx": 0.24,
+      "base_pressure_hpa": 100420.0012,
+      "thermal_peak_utc": "2026-06-15T06:00:00Z",
+      "shear_warnings": [
+        {"start_utc": "2026-06-15T15:30:00+08:00", "end_utc": "2026-06-15T16:15:00+08:00", "severity": "moderate"}
+      ]
+    },
+    {
+      "site_id": "SITE-LZ-03",
+      "site_name": "Linzhou Taihang North Face",
+      "ridge_zone": "henan_linzhou",
+      "terrain_type": "ridge_soaring",
+      "aspect_bucket": "E",
+      "launch_azimuth_deg": 80.0,
+      "elevation_m": 1360.0,
+      "min_wing_rating": "EN-B",
+      "wind_speed_ms": 6.4,
+      "wind_dir_deg": 82.0,
+      "thermal_lift_ms": 3.4,
+      "lapse_rate_c_km": 7.6,
+      "turbulence_idx": 0.31,
+      "base_pressure_hpa": 100420.0045,
+      "thermal_peak_utc": "2026-06-15T06:20:00Z",
+      "shear_warnings": [
+        {"start_utc": "2026-06-15T06:10:00Z", "end_utc": "2026-06-15T06:30:00Z", "severity": "gust_boundary"}
+      ]
+    },
+    {
+      "site_id": "SITE-OOD-99",
+      "site_name": "Extreme Rotor Ridge",
+      "ridge_zone": "storm_front",
+      "terrain_type": "alpine_launch",
+      "aspect_bucket": "NW",
+      "launch_azimuth_deg": 310.0,
+      "elevation_m": 4650.0,
+      "min_wing_rating": "EN-D",
+      "wind_speed_ms": 24.5,
+      "wind_dir_deg": 220.0,
+      "thermal_lift_ms": -4.2,
+      "lapse_rate_c_km": 11.4,
+      "turbulence_idx": 3.85,
+      "base_pressure_hpa": 100420.0089,
+      "thermal_peak_utc": "2026-06-15T03:10:00Z",
+      "shear_warnings": [
+        {"start_utc": "2026-06-15T06:00:00Z", "end_utc": "2026-06-15T07:00:00Z", "severity": "extreme_rotor"},
+        {"start_utc": "2026-06-15T06:30:00Z", "end_utc": "2026-06-15T07:30:00Z", "severity": "severe_shear"}
+      ]
+    },
+    {
+      "site_id": "SITE-FY-02",
+      "site_name": "Fuyang Yong'an Bowl",
+      "ridge_zone": "hangzhou_fuyang",
+      "terrain_type": "thermal_bowl",
+      "aspect_bucket": "SE",
+      "launch_azimuth_deg": 135.0,
+      "elevation_m": 410.0,
+      "min_wing_rating": "EN-A",
+      "wind_speed_ms": 4.8,
+      "wind_dir_deg": 132.0,
+      "thermal_lift_ms": 2.4,
+      "lapse_rate_c_km": 6.8,
+      "turbulence_idx": 0.21,
+      "base_pressure_hpa": 100420.0012,
+      "thermal_peak_utc": "2026-06-15T06:10:00Z",
+      "shear_warnings": []
+    },
+    {
+      "site_id": "SITE-QD-04",
+      "site_name": "Laoshan Coastal Cliff",
+      "ridge_zone": "qingdao_laoshan",
+      "terrain_type": "coastal_cliff",
+      "aspect_bucket": "S",
+      "launch_azimuth_deg": 175.0,
+      "elevation_m": 320.0,
+      "min_wing_rating": "EN-A",
+      "wind_speed_ms": 5.9,
+      "wind_dir_deg": 180.0,
+      "thermal_lift_ms": 1.9,
+      "lapse_rate_c_km": 6.1,
+      "turbulence_idx": 0.19,
+      "base_pressure_hpa": 100420.0012,
+      "thermal_peak_utc": "2026-06-15T05:50:00Z",
+      "shear_warnings": []
+    }
+  ]
+}

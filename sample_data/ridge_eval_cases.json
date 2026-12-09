@@ -1,0 +1,41 @@
+[
+  {
+    "query_id": "EVAL-NORMAL-01",
+    "k": 4,
+    "predicted": [
+      {"site_id": "SITE-DL-01", "aspect_bucket": "E", "terrain_type": "ridge_soaring"},
+      {"site_id": "SITE-FY-02", "aspect_bucket": "SE", "terrain_type": "thermal_bowl"},
+      {"site_id": "SITE-QD-04", "aspect_bucket": "S", "terrain_type": "coastal_cliff"},
+      {"site_id": "SITE-LY-08", "aspect_bucket": "W", "terrain_type": "alpine_launch"}
+    ],
+    "relevance": {
+      "SITE-DL-01": 3.0,
+      "SITE-FY-02": 2.0,
+      "SITE-XJ-06": 2.0,
+      "SITE-LY-08": 1.0
+    }
+  },
+  {
+    "query_id": "EVAL-EMPTY-PRED-02",
+    "k": 4,
+    "predicted": [],
+    "relevance": {"SITE-DL-01": 2.0}
+  },
+  {
+    "query_id": "EVAL-EMPTY-REL-03",
+    "k": 4,
+    "predicted": [
+      {"site_id": "SITE-QD-04", "aspect_bucket": "S", "terrain_type": "coastal_cliff"}
+    ],
+    "relevance": {}
+  },
+  {
+    "query_id": "EVAL-ZERO-HIT-04",
+    "k": 4,
+    "predicted": [
+      {"site_id": "SITE-SZ-07", "aspect_bucket": "SE", "terrain_type": "coastal_cliff"},
+      {"site_id": "SITE-QD-04", "aspect_bucket": "S", "terrain_type": "coastal_cliff"}
+    ],
+    "relevance": {"SITE-DL-01": 3.0, "SITE-AB-05": 2.0}
+  }
+]

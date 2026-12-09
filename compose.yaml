@@ -1,0 +1,12 @@
+services:
+  paraglider-ridge-rank:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      PARAGLIDER_HOST: "0.0.0.0"
+      PARAGLIDER_PORT: "8000"
+      PARAGLIDER_DB_PATH: "/tmp/paraglider_ridge_rank.sqlite"
+    ports:
+      - "20013:8000"
+    restart: unless-stopped

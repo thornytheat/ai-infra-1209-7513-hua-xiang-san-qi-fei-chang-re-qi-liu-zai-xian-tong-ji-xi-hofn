@@ -1,0 +1,26 @@
+[
+  {
+    "request_id": "REQ-PILOT-001",
+    "wing_rating": "en-b",
+    "orientation": "E",
+    "wind_speed": "23.4 km/h",
+    "launch_time_utc": "2026-06-15T06:30:00Z",
+    "top_k": 5
+  },
+  {
+    "request_id": "REQ-PILOT-002",
+    "wing_rating": "ＥＮ－Ｃ",
+    "orientation": "NE",
+    "wind_speed": "16 kt",
+    "launch_time_utc": "2026-06-15T14:30:00+08:00",
+    "top_k": 6
+  },
+  {
+    "request_id": "REQ-PILOT-003",
+    "wing_rating": "EN-A",
+    "orientation": "135.0",
+    "wind_speed": "5.2 m/s",
+    "launch_time_utc": "2026-06-15T06:30:00Z",
+    "top_k": 4
+  }
+]

@@ -1,0 +1,30 @@
+{
+  "policy_id": "ridge-default-policy",
+  "version": 1,
+  "temperature": 1.25,
+  "ood_energy_threshold": -1.2,
+  "ood_zscore_cap": 6.5,
+  "max_consecutive_aspect": 1,
+  "sliding_window_size": 3,
+  "diversity_penalty": 0.35,
+  "thermal_half_life_min": 90.0,
+  "min_thermal_decay_factor": 0.2,
+  "category_weights": {
+    "ridge_soaring": 0.35,
+    "thermal_bowl": 0.30,
+    "coastal_cliff": 0.20,
+    "alpine_launch": 0.15
+  },
+  "category_min_quotas": {
+    "ridge_soaring": 1,
+    "thermal_bowl": 1,
+    "coastal_cliff": 0,
+    "alpine_launch": 0
+  },
+  "wing_wind_limits_ms": {
+    "EN-A": {"max_wind_ms": 6.5, "max_crosswind_ms": 2.5, "max_turbulence": 0.35},
+    "EN-B": {"max_wind_ms": 8.5, "max_crosswind_ms": 3.5, "max_turbulence": 0.50},
+    "EN-C": {"max_wind_ms": 10.5, "max_crosswind_ms": 4.5, "max_turbulence": 0.68},
+    "EN-D": {"max_wind_ms": 12.5, "max_crosswind_ms": 5.5, "max_turbulence": 0.85}
+  }
+}

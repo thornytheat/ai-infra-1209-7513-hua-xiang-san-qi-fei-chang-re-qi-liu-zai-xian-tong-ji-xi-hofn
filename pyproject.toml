@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "paraglider_ridge_rank"
+version = "0.1.0"
+description = "Paraglider launch site fine ranking, wind-aspect scattering, and thermal window reranking engine using Python 3.11 standard library only."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["src"]
