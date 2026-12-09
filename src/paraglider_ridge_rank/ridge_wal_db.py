@@ -19,6 +19,19 @@ class OptimisticLockError(RuntimeError):
         super().__init__(f"{reason_code}: expected version {expected_version}, active version is {actual_version}")
 
 
+class StaleDispatchError(RuntimeError):
+    """Raised when a dispatch was computed under a policy revision that is no longer active."""
+
+    def __init__(self, stale_config_hash: str, active_config_hash: str, reason_code: str = "STALE_POLICY_VERSION") -> None:
+        self.stale_config_hash = stale_config_hash
+        self.active_config_hash = active_config_hash
+        self.reason_code = reason_code
+        super().__init__(
+            f"{reason_code}: dispatch config_hash {stale_config_hash} no longer active "
+            f"(active {active_config_hash})"
+        )
+
+
 class PolicyNotFoundError(LookupError):
     """Raised when a requested policy version does not exist."""
 
@@ -87,6 +100,14 @@ class RidgeWalStore:
                 )
                 """
             )
+            # Idempotency guard: a retried dispatch with the same request_id
+            # must never append a second audit row.
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS ux_rank_journal_request_id
+                ON rank_journal(request_id)
+                """
+            )
 
     @contextmanager
     def begin_immediate(self) -> Iterator[sqlite3.Connection]:
@@ -137,6 +158,15 @@ class RidgeWalStore:
             "note": str(row["note"]),
             "created_utc": str(row["created_utc"]),
         }
+
+    def get_active_config_hash(self, policy_id: str) -> str | None:
+        """Lightweight active config_hash lookup (single indexed column)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT config_hash FROM policy_revisions WHERE policy_id = ? AND is_active = 1 LIMIT 1",
+                (policy_id,),
+            ).fetchone()
+        return None if row is None else str(row["config_hash"])
 
     def list_policy_versions(self, policy_id: str) -> list[dict[str, Any]]:
         with self._lock:
@@ -297,6 +327,30 @@ class RidgeWalStore:
             return 0, "0" * 64
         return int(row["seq_id"]), str(row["entry_hash"])
 
+    def find_journal_by_request_id(self, request_id: str) -> dict[str, Any] | None:
+        """Return the existing audit row for a request_id, or None (idempotency lookup)."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT seq_id, request_id, config_hash, prev_hash, entry_hash, payload_json, created_utc
+                FROM rank_journal
+                WHERE request_id = ?
+                LIMIT 1
+                """,
+                (request_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "seq_id": int(row["seq_id"]),
+            "request_id": str(row["request_id"]),
+            "config_hash": str(row["config_hash"]),
+            "prev_hash": str(row["prev_hash"]),
+            "entry_hash": str(row["entry_hash"]),
+            "payload": json.loads(str(row["payload_json"])),
+            "created_utc": str(row["created_utc"]),
+        }
+
     def append_journal_row(
         self,
         request_id: str,
@@ -305,17 +359,39 @@ class RidgeWalStore:
         entry_hash: str,
         payload_json: str,
         created_utc: str,
-    ) -> int:
+    ) -> tuple[int, bool]:
+        """Insert a journal row idempotently.
+
+        Returns ``(seq_id, inserted)`` where ``inserted`` is False when a row
+        with the same request_id already existed (including a racing insert
+        that landed inside this write transaction).
+        """
         with self.begin_immediate() as conn:
-            cursor = conn.execute(
-                """
-                INSERT INTO rank_journal (
-                    request_id, config_hash, prev_hash, entry_hash, payload_json, created_utc
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (request_id, config_hash, prev_hash, entry_hash, payload_json, created_utc),
-            )
-            return int(cursor.lastrowid)
+            existing = conn.execute(
+                "SELECT seq_id FROM rank_journal WHERE request_id = ? LIMIT 1",
+                (request_id,),
+            ).fetchone()
+            if existing is not None:
+                return int(existing["seq_id"]), False
+            try:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO rank_journal (
+                        request_id, config_hash, prev_hash, entry_hash, payload_json, created_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (request_id, config_hash, prev_hash, entry_hash, payload_json, created_utc),
+                )
+            except sqlite3.IntegrityError:
+                # Hard backstop from the unique index under a raced insert.
+                row = conn.execute(
+                    "SELECT seq_id FROM rank_journal WHERE request_id = ? LIMIT 1",
+                    (request_id,),
+                ).fetchone()
+                if row is None:  # pragma: no cover - defensive
+                    raise
+                return int(row["seq_id"]), False
+            return int(cursor.lastrowid), True
 
     def fetch_journal_rows(self, limit: int = 100) -> list[dict[str, Any]]:
         with self._lock:

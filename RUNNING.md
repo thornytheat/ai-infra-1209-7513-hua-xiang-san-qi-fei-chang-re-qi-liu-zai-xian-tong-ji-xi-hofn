@@ -15,3 +15,16 @@ PYTHONPATH=src python3 -m pytest -q
 ```
 
 请优先使用仓库自带的 CLI 子命令（如 `demo`/`run`、`bench`、`fuzz`/`fault-replay`）进行终端探测、压测与对抗验证；启动服务时直接沿用 README 里的本地命令，去掉 `docker compose exec -T app`。
+
+## 压测与回放命令
+
+```sh
+# 高峰流量回放：输出 p50/p95/p99 尾延迟、峰值内存与各层缓存命中/淘汰
+PYTHONPATH=src python3 -m paraglider_ridge_rank.cli bench --request-count 64 --site-count 48 --repeat 3
+
+# 风切变策略回滚与出单并发的故障竞争回放
+PYTHONPATH=src python3 -m paraglider_ridge_rank.cli fault-replay --request-count 32
+
+# A/B 对照（无界缓存基线 vs 有界 LRU），尾延迟与峰值内存各降 ≥20% 时退出码为 0
+PYTHONPATH=src python3 scripts/ab_benchmark.py
+```

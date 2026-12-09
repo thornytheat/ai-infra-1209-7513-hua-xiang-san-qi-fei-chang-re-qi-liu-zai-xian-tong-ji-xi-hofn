@@ -42,7 +42,7 @@
    对目标槽位数 $K$ 与类别权重 $w_c$，先计算精确配额 $q_c = K \cdot \frac{w_c}{\sum w}$，下界截断得基础配额 $b_c = \lfloor q_c \rfloor$（受最小/最大配额与可用数约束），按余数 $r_c = q_c - b_c$ 降序（同余数按类别字典序稳定决胜）补齐剩余槽位，保证 $\sum_c a_c = K$。
 
 5. **批不变性容限**：
-   同一飞手与候选起飞场集合在 `batch=1` 与混合有效长度 `batch=8`（带 `valid_mask` 填充）下，所有有效候选的打分、自由能与校准概率差值绝对值 `< 1e-9`。
+   同一飞手与候选起飞场集合在 `batch=1` 与混合有效长度 `batch=8`（带 `valid_mask` 填充）下，所有有效候选的打分、自由能与校准概率差值绝对值 `< 1e-9`。多飞手混批（`run_mixed_batch`）按 `pilot_assignments` 分组，各组独立拟合 Welford 统计并独立做 softmax/LSE 归约；不同伞翼等级飞手乱序分批或补空位（padding 行 `assignment=-1` 或 `valid_mask=0`）时，任一飞手有效候选的分数与终排与其单独整算结果一致（容限 `< 1e-9`）。
 
 6. **离线评测空集状态码**：
    - `OK`：正常计算 `NDCG@k`、`MRR`、`ILD` 及最大同向连屏长度 `max_aspect_run`。
@@ -58,5 +58,11 @@
 - `OOD_ENERGY_REJECTED`：Helmholtz 自由能高于分布外拒识阈值。
 - `SHEAR_WINDOW_EXCLUDED`：起飞时刻落入 `[start, end)` 风切变/阵风预警半开区间。
 - `THERMAL_EXPIRED`：热气流有效窗口已过或衰减系数低于最小保留阈值。
-- `STALE_POLICY_VERSION`：乐观锁版本号过期冲突。
+- `STALE_POLICY_VERSION`：乐观锁版本号过期冲突，或出单落日志前校验发现排单依据的 `config_hash` 已非活动版本（风切变策略回滚竞争）。失效排单不发出、不写审计日志，HTTP 层返回 409；未受影响（哈希仍活动）的排单按时发出。
 - `DB_DEGRADED_MEMORY`：持久化数据库路径不可写，降级为内存模式。
+
+## 5. 工程运行不变式
+
+- **审计日志幂等**：`rank_journal.request_id` 建唯一索引；同一 `request_id` 重试命中既有记录后直接返回（`deduplicated=true`），不追加行、不延长 SHA-256 哈希链。写入在 `BEGIN IMMEDIATE` 事务内复检并以唯一约束兜底，高并发同单重试恰好落一行。
+- **缓存有界性**：跨请求缓存（精排、切变重排、区间合并、Welford 统计、安全包络、审计摘要、整链路阶段、飞手规整）统一为容量受限 LRU（默认 512），常驻条目不超过容量；各服务 `cache_stats` 暴露容量/大小/命中/未命中/淘汰。策略发布或回滚清空受配置影响的缓存。
+- **回放性能目标**：相同流量热回放相对冷算，尾延迟（p99）与峰值内存各下降至少 20%（`scripts/ab_benchmark.py` 量化，延迟测量关闭 tracemalloc 并取每请求多次热回放最小值以消除调度噪声）。

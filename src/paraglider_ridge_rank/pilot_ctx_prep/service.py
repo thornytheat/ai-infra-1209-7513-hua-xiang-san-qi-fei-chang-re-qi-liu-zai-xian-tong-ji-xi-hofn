@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
+import json
 import math
 import re
 import unicodedata
 from typing import Any
+
+from paraglider_ridge_rank.common_caches import BoundedLruCache, DEFAULT_CACHE_CAPACITY
 
 from .contracts import (
     CARDINAL_AZIMUTH_DEG,
@@ -122,11 +126,43 @@ def angular_diff_deg(a_deg: float, b_deg: float) -> float:
 class PilotContextService:
     """Normalizes pilot wing ratings, orientations, and safety wind limits."""
 
-    def __init__(self, wing_limits: dict[str, dict[str, float]] | None = None) -> None:
+    def __init__(
+        self,
+        wing_limits: dict[str, dict[str, float]] | None = None,
+        cache_capacity: int = DEFAULT_CACHE_CAPACITY,
+    ) -> None:
         self._limits = {k: dict(v) for k, v in (wing_limits or DEFAULT_WING_LIMITS).items()}
+        # Site envelopes only depend on the pilot safety bounds and the site
+        # telemetry; caching them avoids re-normalizing the same site on every
+        # replay pass.  Cleared whenever wing limits change.
+        self._envelope_cache: BoundedLruCache[str, SiteSuitabilityResult] = BoundedLruCache(cache_capacity)
+
+    @property
+    def cache_stats(self) -> dict[str, Any]:
+        return self._envelope_cache.stats()
 
     def update_limits(self, wing_limits: dict[str, dict[str, float]]) -> None:
         self._limits = {k: dict(v) for k, v in wing_limits.items()}
+        self._envelope_cache.clear()
+
+    def _envelope_cache_key(self, pilot: PilotContext, site: dict[str, Any]) -> str:
+        payload = {
+            "rating": pilot.wing_rating,
+            "rating_rank": pilot.rating_rank,
+            "max_wind_ms": pilot.max_wind_ms,
+            "max_crosswind_ms": pilot.max_crosswind_ms,
+            "max_turbulence": pilot.max_turbulence,
+            "azimuth": pilot.target_azimuth_deg,
+            "site": {
+                "min_wing_rating": site.get("min_wing_rating", "EN-A"),
+                "wind_speed_ms": site.get("wind_speed_ms", 0.0),
+                "wind_dir_deg": site.get("wind_dir_deg", 0.0),
+                "launch_azimuth_deg": site.get("launch_azimuth_deg", 0.0),
+                "turbulence_idx": site.get("turbulence_idx", 0.0),
+            },
+        }
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     def prepare(self, raw: PilotRawInput | dict[str, Any]) -> PilotContext:
         if isinstance(raw, dict):
@@ -175,6 +211,15 @@ class PilotContextService:
         )
 
     def check_site_envelope(self, pilot: PilotContext, site: dict[str, Any]) -> SiteSuitabilityResult:
+        key = self._envelope_cache_key(pilot, site)
+        cached = self._envelope_cache.get(key)
+        if cached is not None:
+            return cached
+        result = self._compute_site_envelope(pilot, site)
+        self._envelope_cache.set(key, result)
+        return result
+
+    def _compute_site_envelope(self, pilot: PilotContext, site: dict[str, Any]) -> SiteSuitabilityResult:
         site_id = str(site.get("site_id", "UNKNOWN"))
         min_rating_raw = site.get("min_wing_rating", "EN-A")
         _, min_rank = normalize_wing_rating(min_rating_raw)

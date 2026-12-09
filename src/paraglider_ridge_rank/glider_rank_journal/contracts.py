@@ -15,6 +15,7 @@ class JournalEntry:
     entry_hash: str
     created_utc: str
     payload: dict[str, Any]
+    deduplicated: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -24,6 +25,7 @@ class JournalEntry:
             "prev_hash": self.prev_hash,
             "entry_hash": self.entry_hash,
             "created_utc": self.created_utc,
+            "deduplicated": self.deduplicated,
             "payload": self.payload,
         }
 

@@ -9,7 +9,11 @@ from typing import Any, Sequence
 
 from paraglider_ridge_rank.pilot_ctx_prep import PilotInputError
 from paraglider_ridge_rank.pipeline import RidgeDispatchPipeline
-from paraglider_ridge_rank.ridge_wal_db import OptimisticLockError, PolicyNotFoundError
+from paraglider_ridge_rank.ridge_wal_db import (
+    OptimisticLockError,
+    PolicyNotFoundError,
+    StaleDispatchError,
+)
 
 
 def _project_root() -> Path:
@@ -120,6 +124,38 @@ def _run_eval(pipeline: RidgeDispatchPipeline, args: argparse.Namespace) -> dict
     return pipeline.evaluate_benchmarks(queries=queries)
 
 
+def _run_bench(pipeline: RidgeDispatchPipeline, args: argparse.Namespace) -> dict[str, Any]:
+    from paraglider_ridge_rank.traffic_replay import (
+        build_pilot_requests,
+        build_sites,
+        replay_traffic,
+    )
+
+    sites = build_sites(count=args.site_count)
+    requests = build_pilot_requests(count=args.request_count)
+    report = replay_traffic(
+        pipeline,
+        requests,
+        sites,
+        repeat=args.repeat,
+        shuffled=not args.ordered,
+    )
+    return {"mode": "bench", "report": report.to_dict()}
+
+
+def _run_fault_replay(pipeline: RidgeDispatchPipeline, args: argparse.Namespace) -> dict[str, Any]:
+    from paraglider_ridge_rank.traffic_replay import (
+        build_pilot_requests,
+        build_sites,
+        replay_fault_race,
+    )
+
+    sites = build_sites(count=args.site_count)
+    requests = build_pilot_requests(count=args.request_count)
+    report = replay_fault_race(pipeline, requests, sites)
+    return {"mode": "fault-replay", "report": report.to_dict()}
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="paraglider_ridge_rank",
@@ -160,6 +196,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     eval_p = subparsers.add_parser("eval", help="Run offline NDCG@k, MRR, and ILD evaluation")
     eval_p.add_argument("--eval-file", default=None, help="Optional evaluation benchmark JSON file")
+
+    bench_p = subparsers.add_parser("bench", help="Replay deterministic peak traffic and measure latency/memory")
+    bench_p.add_argument("--request-count", type=int, default=64)
+    bench_p.add_argument("--site-count", type=int, default=48)
+    bench_p.add_argument("--repeat", type=int, default=2, help="Traffic replay passes (later passes exercise retries)")
+    bench_p.add_argument("--ordered", action="store_true", help="Disable shuffle to replay fixed order")
+
+    fault_p = subparsers.add_parser(
+        "fault-replay",
+        help="Replay a shear-policy rollback racing concurrent dispatches",
+    )
+    fault_p.add_argument("--request-count", type=int, default=32)
+    fault_p.add_argument("--site-count", type=int, default=48)
     return parser
 
 
@@ -183,13 +232,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                 payload = _run_policy(pipeline, args)
             elif args.command == "eval":
                 payload = _run_eval(pipeline, args)
+            elif args.command == "bench":
+                payload = _run_bench(pipeline, args)
+            elif args.command == "fault-replay":
+                payload = _run_fault_replay(pipeline, args)
             else:
                 raise ValueError(f"unknown command: {args.command}")
             print(json.dumps(payload, indent=2, ensure_ascii=False))
             return 0
         finally:
             pipeline.close()
-    except (PilotInputError, OptimisticLockError, PolicyNotFoundError, ValueError, json.JSONDecodeError) as exc:
+    except (
+        PilotInputError,
+        OptimisticLockError,
+        StaleDispatchError,
+        PolicyNotFoundError,
+        ValueError,
+        json.JSONDecodeError,
+    ) as exc:
         err_payload = {"status": "error", "error_type": type(exc).__name__, "message": str(exc)}
         print(json.dumps(err_payload, indent=2, ensure_ascii=False), file=sys.stderr)
         return 2

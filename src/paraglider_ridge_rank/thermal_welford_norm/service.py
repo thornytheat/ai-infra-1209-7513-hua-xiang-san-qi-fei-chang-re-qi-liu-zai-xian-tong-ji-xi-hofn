@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from typing import Any, Sequence
+
+from paraglider_ridge_rank.common_caches import BoundedLruCache, DEFAULT_CACHE_CAPACITY
 
 from .contracts import (
     METEO_FEATURE_KEYS,
@@ -64,18 +68,46 @@ class ThermalWelfordNormService:
         feature_keys: Sequence[str] = METEO_FEATURE_KEYS,
         eps: float = 1e-12,
         var_floor: float = 1e-15,
+        cache_capacity: int = DEFAULT_CACHE_CAPACITY,
     ) -> None:
         self.feature_keys = tuple(feature_keys)
         self.eps = eps
         self.var_floor = var_floor
+        # Fit stats are a pure function of (valid rows, feature keys); retried
+        # or replayed requests with identical sites reuse the Welford summary
+        # instead of re-running the single-pass accumulation.
+        self._stats_cache: BoundedLruCache[str, dict[str, WelfordFeatureStats]] = BoundedLruCache(cache_capacity)
+
+    @property
+    def cache_stats(self) -> dict[str, Any]:
+        return self._stats_cache.stats()
+
+    def _stats_fingerprint(
+        self,
+        sites: Sequence[dict[str, Any]],
+        valid_mask: Sequence[int] | None,
+    ) -> str:
+        payload = {
+            "keys": self.feature_keys,
+            "mask": list(valid_mask) if valid_mask is not None else [1] * len(sites),
+            "rows": [[site.get(key, 0.0) for key in self.feature_keys] for site in sites],
+        }
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     def fit_stats(
         self,
         sites: Sequence[dict[str, Any]],
         valid_mask: Sequence[int] | None = None,
+        use_cache: bool = True,
     ) -> dict[str, WelfordFeatureStats]:
         if valid_mask is not None and len(valid_mask) != len(sites):
             raise ValueError("valid_mask length must match sites length")
+        if use_cache:
+            fingerprint = self._stats_fingerprint(sites, valid_mask)
+            cached = self._stats_cache.get(fingerprint)
+            if cached is not None:
+                return cached
         accumulators = {
             key: WelfordAccumulator(key, eps=self.eps, var_floor=self.var_floor)
             for key in self.feature_keys
@@ -86,7 +118,10 @@ class ThermalWelfordNormService:
             for key in self.feature_keys:
                 raw_val = float(site.get(key, 0.0))
                 accumulators[key].update(raw_val)
-        return {key: acc.finalize() for key, acc in accumulators.items()}
+        stats = {key: acc.finalize() for key, acc in accumulators.items()}
+        if use_cache:
+            self._stats_cache.set(fingerprint, stats)
+        return stats
 
     def transform_with_stats(
         self,

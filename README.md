@@ -38,6 +38,15 @@ PYTHONPATH=src python3 -m paraglider_ridge_rank.cli policy show
 # 运行离线评测套件
 PYTHONPATH=src python3 -m paraglider_ridge_rank.cli eval
 
+# 回放高峰流量，量化尾延迟/峰值内存与有界缓存命中（确定性流量，可重复回放）
+PYTHONPATH=src python3 -m paraglider_ridge_rank.cli bench --request-count 64 --site-count 48 --repeat 3
+
+# 回放风切变策略回滚与出单并发的故障竞争，校验失效拦截与日志对齐
+PYTHONPATH=src python3 -m paraglider_ridge_rank.cli fault-replay --request-count 32
+
+# A/B 对照：无界缓存基线 vs 有界 LRU，输出尾延迟/峰值内存降幅是否达标（各 ≥20%）
+PYTHONPATH=src python3 scripts/ab_benchmark.py
+
 # 启动 HTTP 服务（默认监听 0.0.0.0:8000，容器映射 20013:8000）
 PYTHONPATH=src python3 -m paraglider_ridge_rank.server --host 0.0.0.0 --port 8000
 ```
@@ -55,6 +64,14 @@ PYTHONPATH=src python3 -m paraglider_ridge_rank.server --host 0.0.0.0 --port 800
 - `GET /api/journal/entries`、`POST /api/journal/verify`、`POST /api/journal/export`：哈希链日志查询、篡改核验与原子 JSON 导出。
 - `POST /api/eval/metrics`：运行离线排序与多样性指标评测。
 - `POST /api/pipeline/rerank`：串联全流程生成飞场终排单并写入审计日志。
+- `POST /api/pipeline/mixed-batch`：多飞手乱序/补位混批，按飞手分组独立归约，分数与终排与整算一致；回滚竞争下失效单在 `stale_requests` 中返回且不发单、不落日志。
+
+## 高峰混批与并发一致性保证
+
+- **批不变（整算等价）**：`launch_safety_ranker` 的 Softmax/LogSumExp 归约严格限定在单个飞手的有效候选上；`run_mixed_batch` 按飞手分组，各自独立做 Welford 标准化与概率归约，padding 槽位与其他飞手候选不参与。不同等级飞手乱序分批、补空位时，有效候选的 `raw_logit`/`calibrated_prob`/`helmholtz_energy` 与 `batch=1` 整算差值 `< 1e-9`。
+- **有界内存**：精排、切变重排、Welford 统计、安全包络、审计摘要全部使用容量受限的 LRU（默认 512），峰值内存不再随唯一请求数增长；缓存命中/淘汰计数通过各服务 `cache_stats` 与 bench 报告暴露。
+- **日志幂等**：审计表对 `request_id` 建唯一索引，同一单重试命中既有记录直接返回（`deduplicated=true`），不追加行、不延长哈希链。
+- **回滚出单门控**：出单落日志前在锁内校验 `config_hash` 仍为活动版本；风切变策略回滚导致失效的排单抛 `STALE_POLICY_VERSION`（HTTP 409），既不发单也不记日志，未受影响的排单按时发出，日志 `config_hash` 与出单依据严格一致。
 
 ## 容器构建与启动
 

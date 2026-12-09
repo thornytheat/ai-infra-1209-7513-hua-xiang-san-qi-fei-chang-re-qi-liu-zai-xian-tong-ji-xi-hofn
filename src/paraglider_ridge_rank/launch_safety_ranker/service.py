@@ -6,6 +6,7 @@ import json
 import math
 from typing import Any, Sequence
 
+from paraglider_ridge_rank.common_caches import BoundedLruCache, DEFAULT_CACHE_CAPACITY
 from paraglider_ridge_rank.pilot_ctx_prep.contracts import PilotContext, SiteSuitabilityResult
 from paraglider_ridge_rank.thermal_welford_norm.contracts import NormalizedSiteFeatures
 
@@ -22,7 +23,7 @@ def shifted_logsumexp(logits: Sequence[float], temperature: float = 1.0) -> floa
     m = max(scaled)
     if not math.isfinite(m):
         return m
-    acc = sum(math.exp(v - m) for v in scaled)
+    acc = math.fsum(math.exp(v - m) for v in scaled)
     return m + math.log(acc)
 
 
@@ -35,7 +36,7 @@ def shifted_softmax(logits: Sequence[float], temperature: float = 1.0) -> tuple[
     scaled = [float(x) / temperature for x in logits]
     m = max(scaled)
     exps = [math.exp(v - m) for v in scaled]
-    denom = sum(exps)
+    denom = math.fsum(exps)
     if denom <= 0.0 or not math.isfinite(denom):
         uniform = 1.0 / len(logits)
         return tuple(uniform for _ in logits)
@@ -113,21 +114,28 @@ def _angular_diff(a_deg: float, b_deg: float) -> float:
 
 
 class LaunchSafetyRankerService:
-    """Batch-invariant safety ranker with Helmholtz OOD gating and config_hash cache."""
+    """Batch-invariant safety ranker with Helmholtz OOD gating and bounded LRU cache."""
 
-    def __init__(self, config: SafetyRankerConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: SafetyRankerConfig | None = None,
+        cache_capacity: int = DEFAULT_CACHE_CAPACITY,
+    ) -> None:
         self.config = config or SafetyRankerConfig()
         self.active_config_hash = "bootstrap"
         self.invalidation_count = 0
-        self._cache: dict[str, SafetyRankBatchResult] = {}
+        self._cache: BoundedLruCache[str, SafetyRankBatchResult] = BoundedLruCache(cache_capacity)
+
+    @property
+    def cache_stats(self) -> dict[str, Any]:
+        return self._cache.stats()
 
     def update_config(self, config: SafetyRankerConfig, config_hash: str) -> int:
         self.config = config
         return self.invalidate_cache(config_hash)
 
     def invalidate_cache(self, new_config_hash: str) -> int:
-        cleared = len(self._cache)
-        self._cache.clear()
+        cleared = self._cache.clear()
         self.active_config_hash = new_config_hash
         self.invalidation_count += 1
         return cleared
@@ -222,6 +230,13 @@ class LaunchSafetyRankerService:
         config_hash: str | None = None,
         use_cache: bool = True,
     ) -> SafetyRankBatchResult:
+        """Score one pilot's candidate batch.
+
+        Softmax / LogSumExp reductions stay scoped to this single pilot's
+        valid sites, so padding slots and other pilots' sites can never
+        pollute the calibrated probabilities (batch invariance).
+        """
+
         eff_hash = config_hash or self.active_config_hash
         if valid_mask is not None and len(valid_mask) != len(sites):
             raise ValueError("valid_mask length must match sites length")
@@ -229,17 +244,18 @@ class LaunchSafetyRankerService:
             raise ValueError("norm_features length must match sites length")
 
         cache_key = self._request_cache_key(pilot, sites, valid_mask, eff_hash)
-        if use_cache and eff_hash == self.active_config_hash and cache_key in self._cache:
-            cached = self._cache[cache_key]
-            return SafetyRankBatchResult(
-                request_id=cached.request_id,
-                config_hash=cached.config_hash,
-                candidates=cached.candidates,
-                batch_logsumexp=cached.batch_logsumexp,
-                ood_rejected_ids=cached.ood_rejected_ids,
-                cache_hit=True,
-                valid_count=cached.valid_count,
-            )
+        if use_cache and eff_hash == self.active_config_hash:
+            cached = self._cache.get(cache_key)
+            if cached is not None:
+                return SafetyRankBatchResult(
+                    request_id=cached.request_id,
+                    config_hash=cached.config_hash,
+                    candidates=cached.candidates,
+                    batch_logsumexp=cached.batch_logsumexp,
+                    ood_rejected_ids=cached.ood_rejected_ids,
+                    cache_hit=True,
+                    valid_count=cached.valid_count,
+                )
 
         mask = [1 if valid_mask is None else (1 if valid_mask[i] else 0) for i in range(len(sites))]
         valid_indices = [i for i, m in enumerate(mask) if m == 1]
@@ -257,6 +273,8 @@ class LaunchSafetyRankerService:
             per_site_meta.append((heads, raw_logit, ood_rej, reasons))
             valid_raw_logits.append(raw_logit)
 
+        # The reduction pool contains only this pilot's valid logits; padded
+        # slots never enter the denominator regardless of batch shape.
         valid_probs = shifted_softmax(valid_raw_logits, temperature=self.config.temperature)
         batch_lse = shifted_logsumexp(valid_raw_logits, temperature=self.config.temperature)
         prob_by_idx = {idx: prob for idx, prob in zip(valid_indices, valid_probs)}
@@ -334,5 +352,63 @@ class LaunchSafetyRankerService:
         )
         if use_cache:
             self.active_config_hash = eff_hash
-            self._cache[cache_key] = result
+            self._cache.set(cache_key, result)
         return result
+
+    def score_mixed_batch(
+        self,
+        pilots: Sequence[PilotContext],
+        sites: Sequence[dict[str, Any]],
+        pilot_assignments: Sequence[int],
+        valid_mask: Sequence[int] | None = None,
+        norm_features_by_pilot: dict[str, Sequence[NormalizedSiteFeatures]] | None = None,
+        suitability_maps: dict[str, dict[str, SiteSuitabilityResult]] | None = None,
+        config_hash: str | None = None,
+    ) -> dict[str, SafetyRankBatchResult]:
+        """Score a shuffled mixed batch carrying several pilots' candidates.
+
+        ``pilot_assignments[i]`` indexes into ``pilots`` and says which pilot
+        owns row ``i`` (padding rows use ``-1``).  Every pilot's Welford
+        normalization and softmax/LSE reduction run over *that pilot's own
+        valid sites only*, so the scores and final ranking are identical to
+        computing each pilot standalone ("整算"), regardless of row order,
+        batch size or padding slots.
+        """
+
+        if len(pilot_assignments) != len(sites):
+            raise ValueError("pilot_assignments length must match sites length")
+        if valid_mask is not None and len(valid_mask) != len(sites):
+            raise ValueError("valid_mask length must match sites length")
+        if not pilots:
+            return {}
+
+        grouped: dict[int, list[int]] = {}
+        for row_idx, owner in enumerate(pilot_assignments):
+            if owner is None or owner < 0:
+                continue
+            if valid_mask is not None and valid_mask[row_idx] == 0:
+                continue
+            if owner < 0 or owner >= len(pilots):
+                raise ValueError(f"pilot assignment index {owner} out of range for {len(pilots)} pilots")
+            grouped.setdefault(owner, []).append(row_idx)
+
+        results: dict[str, SafetyRankBatchResult] = {}
+        for owner, row_indices in grouped.items():
+            pilot = pilots[owner]
+            group_sites = [sites[i] for i in row_indices]
+            group_mask = [1] * len(row_indices)
+            if norm_features_by_pilot is not None:
+                group_norm = norm_features_by_pilot.get(pilot.request_id)
+            else:
+                group_norm = None
+            group_suit = (suitability_maps or {}).get(pilot.request_id)
+            group_result = self.score_batch(
+                pilot=pilot,
+                sites=group_sites,
+                norm_features=group_norm,
+                suitability_map=group_suit,
+                valid_mask=group_mask,
+                config_hash=config_hash,
+            )
+            results[pilot.request_id] = group_result
+        return results

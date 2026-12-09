@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
+from threading import RLock
 from typing import Any, Sequence
 
 from paraglider_ridge_rank.aspect_div_mixer import AspectDivMixerService, AspectMixConfig
-from paraglider_ridge_rank.glider_rank_journal import GliderRankJournalService
+from paraglider_ridge_rank.common_caches import BoundedLruCache, DEFAULT_CACHE_CAPACITY
+from paraglider_ridge_rank.glider_rank_journal import GliderRankJournalService, JournalEntry
 from paraglider_ridge_rank.launch_safety_ranker import LaunchSafetyRankerService, SafetyRankerConfig
 from paraglider_ridge_rank.pilot_ctx_prep import PilotContextService
-from paraglider_ridge_rank.ridge_policy_vault import RidgePolicyVaultService
+from paraglider_ridge_rank.ridge_policy_vault import RidgePolicyVaultService, StaleDispatchError
 from paraglider_ridge_rank.ridge_wal_db import RidgeWalStore
 from paraglider_ridge_rank.shear_win_rerank import ShearWinConfig, ShearWinRerankService
 from paraglider_ridge_rank.thermal_rank_eval import ThermalRankEvalService
@@ -62,8 +65,73 @@ class RidgeDispatchPipeline:
         )
         self.eval_service = ThermalRankEvalService()
 
+        # Serializes the "rank -> staleness gate -> journal" critical section
+        # so a rollback racing an emission cannot interleave between the gate
+        # check and the journal append.
+        self._dispatch_lock = RLock()
+
+        # Whole-pipeline stage memoization: a replayed request with identical
+        # pilot + sites + policy hash reuses every stage output and skips the
+        # Welford/envelope/head/mix/rerank recomputation entirely. Bounded so
+        # peak memory stays flat regardless of traffic history length.
+        self._stage_cache: BoundedLruCache[str, dict[str, Any]] = BoundedLruCache(DEFAULT_CACHE_CAPACITY)
+        # Pilot normalization is a pure function of the raw request; memoize it
+        # so retried/replayed requests skip re-parsing rating/azimuth/wind/timestamp.
+        self._pilot_cache: BoundedLruCache[str, Any] = BoundedLruCache(DEFAULT_CACHE_CAPACITY)
+
         self._seed_sites_cache: dict[str, Any] = self._load_sites_seed()
         self._bootstrap_policy()
+
+    @property
+    def stage_cache_stats(self) -> dict[str, Any]:
+        return self._stage_cache.stats()
+
+    @property
+    def pilot_cache_stats(self) -> dict[str, Any]:
+        return self._pilot_cache.stats()
+
+    def _prepare_pilot_cached(self, pilot_request: dict[str, Any]) -> Any:
+        raw = json.dumps(pilot_request, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        key = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        cached = self._pilot_cache.get(key)
+        if cached is not None:
+            return cached
+        pilot_ctx = self.pilot_service.prepare(pilot_request)
+        self._pilot_cache.set(key, pilot_ctx)
+        return pilot_ctx
+
+    def _stage_fingerprint(
+        self,
+        pilot_ctx: Any,
+        site_list: Sequence[dict[str, Any]],
+        valid_mask: Sequence[int] | None,
+        config_hash: str,
+    ) -> str:
+        # Lightweight structural fingerprint: a tuple of the scalar inputs that
+        # actually feed the ranking math, avoiding full per-site JSON encoding.
+        parts: list[Any] = [config_hash, pilot_ctx.request_id, pilot_ctx.wing_rating,
+                            pilot_ctx.rating_rank, pilot_ctx.target_azimuth_deg,
+                            pilot_ctx.max_wind_ms, pilot_ctx.max_crosswind_ms,
+                            pilot_ctx.max_turbulence, pilot_ctx.top_k,
+                            pilot_ctx.launch_time_utc]
+        mask = valid_mask if valid_mask is not None else [1] * len(site_list)
+        for s, m in zip(site_list, mask):
+            parts.append((
+                m,
+                s.get("site_id"),
+                s.get("wind_speed_ms"),
+                s.get("thermal_lift_ms"),
+                s.get("lapse_rate_c_km"),
+                s.get("turbulence_idx"),
+                s.get("launch_azimuth_deg"),
+                s.get("wind_dir_deg"),
+                s.get("min_wing_rating"),
+                s.get("aspect_bucket"),
+                s.get("terrain_type"),
+                s.get("thermal_peak_utc"),
+                tuple(tuple(sorted(w.items())) for w in s.get("shear_warnings", ())),
+            ))
+        return hashlib.sha256(repr(parts).encode("utf-8")).hexdigest()
 
     def _load_sites_seed(self) -> dict[str, Any]:
         if self.sites_path.is_file():
@@ -118,20 +186,19 @@ class RidgeDispatchPipeline:
     def default_sites(self) -> list[dict[str, Any]]:
         return [dict(s) for s in self._seed_sites_cache.get("sites", [])]
 
-    def run_rerank(
+    def _build_dispatch_payload(
         self,
-        pilot_request: dict[str, Any],
-        sites: Sequence[dict[str, Any]] | None = None,
-        valid_mask: Sequence[int] | None = None,
-        persist_journal: bool = True,
+        pilot_ctx: Any,
+        active_rev: Any,
+        site_list: Sequence[dict[str, Any]],
+        valid_mask: Sequence[int] | None,
     ) -> dict[str, Any]:
-        active_rev = self.policy_vault.get_active()
-        self._sync_non_cached_configs(active_rev.payload)
+        """Run the deterministic ranking stages for one pilot's candidate set."""
 
-        pilot_ctx = self.pilot_service.prepare(pilot_request)
-        site_list = list(sites) if sites is not None else self.default_sites()
-        if valid_mask is not None and len(valid_mask) != len(site_list):
-            raise ValueError("valid_mask length must match sites length")
+        stage_key = self._stage_fingerprint(pilot_ctx, site_list, valid_mask, active_rev.config_hash)
+        cached_stage = self._stage_cache.get(stage_key)
+        if cached_stage is not None:
+            return cached_stage
 
         suitability_map = {}
         for idx, site in enumerate(site_list):
@@ -140,6 +207,8 @@ class RidgeDispatchPipeline:
             sid = str(site.get("site_id", f"SITE-{idx}"))
             suitability_map[sid] = self.pilot_service.check_site_envelope(pilot_ctx, site)
 
+        # Welford stats are fit on this pilot's valid sites only, keeping
+        # batch=1 and padded/shuffled batches numerically identical.
         welford_report = self.welford_service.fit_transform(site_list, valid_mask=valid_mask)
         rank_result = self.ranker_service.score_batch(
             pilot=pilot_ctx,
@@ -155,21 +224,27 @@ class RidgeDispatchPipeline:
             launch_time_utc=pilot_ctx.launch_time_utc,
             config_hash=active_rev.config_hash,
         )
+        stage = {
+            "pilot_context": pilot_ctx,
+            "welford_report": welford_report,
+            "rank_result": rank_result,
+            "mix_result": mix_result,
+            "shear_result": shear_result,
+        }
+        self._stage_cache.set(stage_key, stage)
+        return stage
 
-        journal_dict: dict[str, Any] | None = None
-        if persist_journal:
-            entry = self.journal_service.record_rerank(
-                request_id=pilot_ctx.request_id,
-                config_hash=active_rev.config_hash,
-                rerank_result=shear_result,
-                extra_meta={
-                    "wing_rating": pilot_ctx.wing_rating,
-                    "policy_version": active_rev.version,
-                    "max_consecutive_aspect_run": mix_result.max_consecutive_aspect_run,
-                },
-            )
-            journal_dict = entry.to_dict()
-
+    def _assemble_response(
+        self,
+        pilot_ctx: Any,
+        active_rev: Any,
+        stage: dict[str, Any],
+        journal_entry: JournalEntry | None,
+    ) -> dict[str, Any]:
+        welford_report = stage["welford_report"]
+        rank_result = stage["rank_result"]
+        mix_result = stage["mix_result"]
+        shear_result = stage["shear_result"]
         return {
             "request_id": pilot_ctx.request_id,
             "policy_version": active_rev.version,
@@ -183,8 +258,138 @@ class RidgeDispatchPipeline:
             "safety_ranking": rank_result.to_dict(),
             "aspect_mixing": mix_result.to_dict(),
             "final_dispatch": shear_result.to_dict(),
-            "journal_entry": journal_dict,
+            "journal_entry": journal_entry.to_dict() if journal_entry is not None else None,
         }
+
+    def run_rerank(
+        self,
+        pilot_request: dict[str, Any],
+        sites: Sequence[dict[str, Any]] | None = None,
+        valid_mask: Sequence[int] | None = None,
+        persist_journal: bool = True,
+    ) -> dict[str, Any]:
+        active_rev = self.policy_vault.get_active()
+        self._sync_non_cached_configs(active_rev.payload)
+
+        pilot_ctx = self._prepare_pilot_cached(pilot_request)
+        site_list = list(sites) if sites is not None else self.default_sites()
+        if valid_mask is not None and len(valid_mask) != len(site_list):
+            raise ValueError("valid_mask length must match sites length")
+
+        stage = self._build_dispatch_payload(pilot_ctx, active_rev, site_list, valid_mask)
+        mix_result = stage["mix_result"]
+        shear_result = stage["shear_result"]
+
+        journal_entry: JournalEntry | None = None
+        if persist_journal:
+            with self._dispatch_lock:
+                # Re-check under the lock: a rollback landing after ranking
+                # but before emission invalidates this dispatch.  The stale
+                # result is neither sent nor journaled; unaffected hashes
+                # pass straight through.
+                current_rev = self.policy_vault.assert_dispatch_current(active_rev.config_hash)
+                journal_entry = self.journal_service.record_rerank(
+                    request_id=pilot_ctx.request_id,
+                    config_hash=current_rev.config_hash,
+                    rerank_result=shear_result,
+                    extra_meta={
+                        "wing_rating": pilot_ctx.wing_rating,
+                        "policy_version": current_rev.version,
+                        "max_consecutive_aspect_run": mix_result.max_consecutive_aspect_run,
+                    },
+                )
+            active_rev = current_rev
+
+        return self._assemble_response(pilot_ctx, active_rev, stage, journal_entry)
+
+    def run_mixed_batch(
+        self,
+        pilot_requests: Sequence[dict[str, Any]],
+        sites: Sequence[dict[str, Any]],
+        pilot_assignments: Sequence[int],
+        valid_mask: Sequence[int] | None = None,
+        persist_journal: bool = True,
+    ) -> dict[str, Any]:
+        """Rank several pilots' shuffled/partially-padded candidates in one batch.
+
+        Rows may arrive in any order, interleaved across wing ratings, with
+        padding slots (``pilot_assignments[i] == -1`` or ``valid_mask[i] == 0``).
+        Each pilot is ranked on its own valid candidate subset with its own
+        Welford statistics, so every pilot's safety scores and final ranking
+        match a standalone ("整算") computation exactly.
+
+        Emission is gated per pilot: dispatches whose policy revision was
+        rolled back mid-flight are reported as stale and never journaled,
+        while unaffected dispatches are emitted and audited on time.
+        Retried request_ids are deduplicated by the journal.
+        """
+
+        if len(pilot_assignments) != len(sites):
+            raise ValueError("pilot_assignments length must match sites length")
+        if valid_mask is not None and len(valid_mask) != len(sites):
+            raise ValueError("valid_mask length must match sites length")
+        if not pilot_requests:
+            return {"results": {}, "stale_requests": {}, "order": []}
+
+        active_rev = self.policy_vault.get_active()
+        self._sync_non_cached_configs(active_rev.payload)
+
+        pilots = [self._prepare_pilot_cached(req) for req in pilot_requests]
+        grouped_rows: dict[int, list[int]] = {}
+        for row_idx, owner in enumerate(pilot_assignments):
+            if owner is None or owner < 0:
+                continue
+            if valid_mask is not None and valid_mask[row_idx] == 0:
+                continue
+            if owner >= len(pilots):
+                raise ValueError(f"pilot assignment index {owner} out of range for {len(pilots)} pilots")
+            grouped_rows.setdefault(owner, []).append(row_idx)
+
+        results: dict[str, Any] = {}
+        stale: dict[str, Any] = {}
+        order: list[str] = []
+
+        for owner, row_indices in grouped_rows.items():
+            pilot_ctx = pilots[owner]
+            order.append(pilot_ctx.request_id)
+            group_sites = [sites[i] for i in row_indices]
+            group_mask = [1] * len(row_indices)
+            stage = self._build_dispatch_payload(pilot_ctx, active_rev, group_sites, group_mask)
+
+            entry: JournalEntry | None = None
+            if persist_journal:
+                try:
+                    with self._dispatch_lock:
+                        current_rev = self.policy_vault.assert_dispatch_current(active_rev.config_hash)
+                        entry = self.journal_service.record_rerank(
+                            request_id=pilot_ctx.request_id,
+                            config_hash=current_rev.config_hash,
+                            rerank_result=stage["shear_result"],
+                            extra_meta={
+                                "wing_rating": pilot_ctx.wing_rating,
+                                "policy_version": current_rev.version,
+                                "max_consecutive_aspect_run": stage["mix_result"].max_consecutive_aspect_run,
+                                "batch_mode": "mixed",
+                            },
+                        )
+                except StaleDispatchError as exc:
+                    stale[pilot_ctx.request_id] = {
+                        "request_id": pilot_ctx.request_id,
+                        "reason_code": exc.reason_code,
+                        "stale_config_hash": exc.stale_config_hash,
+                        "active_config_hash": exc.active_config_hash,
+                        "journaled": False,
+                    }
+                    continue
+                rev_for_response = current_rev
+            else:
+                rev_for_response = active_rev
+
+            results[pilot_ctx.request_id] = self._assemble_response(
+                pilot_ctx, rev_for_response, stage, entry
+            )
+
+        return {"results": results, "stale_requests": stale, "order": order}
 
     def publish_policy(
         self,
@@ -200,6 +405,8 @@ class RidgeDispatchPipeline:
             note=note,
         )
         self._sync_non_cached_configs(receipt.revision.payload)
+        self._stage_cache.clear()
+        self._pilot_cache.clear()
         return receipt.to_dict()
 
     def rollback_policy(
@@ -216,6 +423,8 @@ class RidgeDispatchPipeline:
             note=note,
         )
         self._sync_non_cached_configs(receipt.revision.payload)
+        self._stage_cache.clear()
+        self._pilot_cache.clear()
         return receipt.to_dict()
 
     def evaluate_benchmarks(self, queries: Sequence[dict[str, Any]] | None = None) -> dict[str, Any]:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import threading
 from typing import Any
 
 from paraglider_ridge_rank.glider_rank_journal.service import GliderRankJournalService
@@ -12,6 +13,7 @@ from paraglider_ridge_rank.ridge_wal_db import (
     OptimisticLockError,
     PolicyNotFoundError,
     RidgeWalStore,
+    StaleDispatchError,
 )
 from paraglider_ridge_rank.shear_win_rerank.contracts import ShearWinConfig
 from paraglider_ridge_rank.shear_win_rerank.service import ShearWinRerankService
@@ -59,6 +61,11 @@ class RidgePolicyVaultService:
         self.ranker = ranker
         self.shear_reranker = shear_reranker
         self.journal = journal
+        # In-memory active revision cache: avoids a SQLite round trip per
+        # dispatch while staying coherent because every mutating path
+        # refreshes or invalidates it under the vault lock.
+        self._active_cache: PolicyRevision | None = None
+        self._cache_lock = threading.RLock()
 
     def bind_downstream(
         self,
@@ -91,13 +98,41 @@ class RidgePolicyVaultService:
         )
         revision = self._to_revision(rec)
         self._propagate_config(revision)
+        with self._cache_lock:
+            self._active_cache = revision
         return revision
 
     def get_active(self) -> PolicyRevision:
+        with self._cache_lock:
+            if self._active_cache is not None:
+                return self._active_cache
         rec = self.store.get_active_policy(self.policy_id)
         if rec is None:
             raise PolicyNotFoundError(f"no active policy for {self.policy_id}")
-        return self._to_revision(rec)
+        revision = self._to_revision(rec)
+        with self._cache_lock:
+            self._active_cache = revision
+        return revision
+
+    def invalidate_active_cache(self) -> None:
+        """Drop the cached active revision (used after external store changes)."""
+        with self._cache_lock:
+            self._active_cache = None
+
+    def assert_dispatch_current(self, config_hash: str) -> PolicyRevision:
+        """Gate dispatch emission on the policy revision still being active.
+
+        When a shear-strategy rollback lands while a dispatch is in flight,
+        the dispatch computed under the pre-rollback ``config_hash`` fails
+        this check with :class:`StaleDispatchError` so the stale ranking is
+        neither sent nor journaled.  Unaffected dispatches (same config
+        hash as the now-active revision) pass and emit on time.
+        """
+
+        active = self.get_active()
+        if config_hash != active.config_hash:
+            raise StaleDispatchError(config_hash, active.config_hash)
+        return active
 
     def list_history(self) -> list[dict[str, Any]]:
         return self.store.list_policy_versions(self.policy_id)
@@ -133,6 +168,8 @@ class RidgePolicyVaultService:
         )
         revision = self._to_revision(rec)
         invalidated = self._propagate_config(revision)
+        with self._cache_lock:
+            self._active_cache = revision
         return PolicyTransitionReceipt(
             action="publish",
             revision=revision,
@@ -159,6 +196,8 @@ class RidgePolicyVaultService:
         )
         revision = self._to_revision(rec)
         invalidated = self._propagate_config(revision)
+        with self._cache_lock:
+            self._active_cache = revision
         return PolicyTransitionReceipt(
             action="rollback",
             revision=revision,
@@ -208,6 +247,7 @@ __all__ = [
     "OptimisticLockError",
     "PolicyNotFoundError",
     "RidgePolicyVaultService",
+    "StaleDispatchError",
     "compute_policy_hash",
     "validate_policy_payload",
 ]

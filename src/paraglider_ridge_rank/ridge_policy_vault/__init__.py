@@ -4,6 +4,7 @@ from .service import (
     OptimisticLockError,
     PolicyNotFoundError,
     RidgePolicyVaultService,
+    StaleDispatchError,
     compute_policy_hash,
     validate_policy_payload,
 )
@@ -15,6 +16,7 @@ __all__ = [
     "PolicyRevision",
     "PolicyTransitionReceipt",
     "RidgePolicyVaultService",
+    "StaleDispatchError",
     "compute_policy_hash",
     "validate_policy_payload",
 ]

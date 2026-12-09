@@ -8,6 +8,7 @@ from pathlib import Path
 import tempfile
 from typing import Any, Sequence
 
+from paraglider_ridge_rank.common_caches import BoundedLruCache, DEFAULT_CACHE_CAPACITY
 from paraglider_ridge_rank.ridge_wal_db import RidgeWalStore
 from paraglider_ridge_rank.shear_win_rerank.contracts import ShearRerankResult
 
@@ -98,11 +99,15 @@ def verify_hash_chain(entries: Sequence[JournalEntry | dict[str, Any]]) -> Chain
 class GliderRankJournalService:
     """Hash-chained ranking audit journal with config_hash cache and atomic JSON export."""
 
-    def __init__(self, store: RidgeWalStore) -> None:
+    def __init__(self, store: RidgeWalStore, cache_capacity: int = DEFAULT_CACHE_CAPACITY) -> None:
         self.store = store
         self.active_config_hash = "bootstrap"
         self.invalidation_count = 0
-        self._summary_cache: dict[str, dict[str, Any]] = {}
+        self._summary_cache: BoundedLruCache[str, dict[str, Any]] = BoundedLruCache(cache_capacity)
+
+    @property
+    def cache_stats(self) -> dict[str, Any]:
+        return self._summary_cache.stats()
 
     def invalidate_cache(self, new_config_hash: str) -> int:
         cleared = len(self._summary_cache)
@@ -118,6 +123,27 @@ class GliderRankJournalService:
         rerank_result: ShearRerankResult,
         extra_meta: dict[str, Any] | None = None,
     ) -> JournalEntry:
+        """Record a dispatch audit entry, idempotently per request_id.
+
+        A retry carrying the same ``request_id`` never appends a second row
+        and never extends the hash chain: the original entry is returned with
+        ``deduplicated=True`` so callers can tell replay traffic apart.
+        """
+
+        existing_row = self.store.find_journal_by_request_id(request_id)
+        if existing_row is not None:
+            self.active_config_hash = existing_row["config_hash"]
+            return JournalEntry(
+                seq_id=existing_row["seq_id"],
+                request_id=existing_row["request_id"],
+                config_hash=existing_row["config_hash"],
+                prev_hash=existing_row["prev_hash"],
+                entry_hash=existing_row["entry_hash"],
+                created_utc=existing_row["created_utc"],
+                payload=existing_row["payload"],
+                deduplicated=True,
+            )
+
         created_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         payload = {
             "launch_time_utc": rerank_result.launch_time_utc,
@@ -131,7 +157,7 @@ class GliderRankJournalService:
         _, prev_hash = self.store.last_journal_hash()
         entry_hash = compute_entry_hash(prev_hash, request_id, config_hash, payload, created_utc)
         payload_json = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-        seq_id = self.store.append_journal_row(
+        seq_id, inserted = self.store.append_journal_row(
             request_id=request_id,
             config_hash=config_hash,
             prev_hash=prev_hash,
@@ -139,6 +165,22 @@ class GliderRankJournalService:
             payload_json=payload_json,
             created_utc=created_utc,
         )
+        if not inserted:
+            # A racing retry won the insert inside the write transaction;
+            # return the persisted original rather than a fabricated entry.
+            winner = self.store.find_journal_by_request_id(request_id)
+            assert winner is not None
+            self.active_config_hash = winner["config_hash"]
+            return JournalEntry(
+                seq_id=winner["seq_id"],
+                request_id=winner["request_id"],
+                config_hash=winner["config_hash"],
+                prev_hash=winner["prev_hash"],
+                entry_hash=winner["entry_hash"],
+                created_utc=winner["created_utc"],
+                payload=winner["payload"],
+                deduplicated=True,
+            )
         self.active_config_hash = config_hash
         self._summary_cache.clear()
         return JournalEntry(
@@ -149,6 +191,7 @@ class GliderRankJournalService:
             entry_hash=entry_hash,
             created_utc=created_utc,
             payload=payload,
+            deduplicated=False,
         )
 
     def list_entries(self, limit: int = 100) -> list[JournalEntry]:
@@ -168,10 +211,12 @@ class GliderRankJournalService:
 
     def get_cached_summary(self, config_hash: str | None = None) -> dict[str, Any]:
         eff_hash = config_hash or self.active_config_hash
-        if eff_hash in self._summary_cache and eff_hash == self.active_config_hash:
-            cached = dict(self._summary_cache[eff_hash])
-            cached["cache_hit"] = True
-            return cached
+        if eff_hash == self.active_config_hash:
+            cached = self._summary_cache.get(eff_hash)
+            if cached is not None:
+                hydrated = dict(cached)
+                hydrated["cache_hit"] = True
+                return hydrated
         entries = self.list_entries(limit=500)
         verification = verify_hash_chain(entries)
         summary = {
@@ -183,7 +228,7 @@ class GliderRankJournalService:
             "cache_hit": False,
         }
         self.active_config_hash = eff_hash
-        self._summary_cache[eff_hash] = dict(summary)
+        self._summary_cache.set(eff_hash, dict(summary))
         return summary
 
     def verify_persisted_chain(self, limit: int = 1000) -> ChainVerificationResult:

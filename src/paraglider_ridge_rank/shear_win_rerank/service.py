@@ -6,6 +6,7 @@ import json
 from typing import Any, Sequence
 
 from paraglider_ridge_rank.aspect_div_mixer.contracts import DiversifiedCandidate
+from paraglider_ridge_rank.common_caches import BoundedLruCache, DEFAULT_CACHE_CAPACITY
 
 from .contracts import (
     ExcludedShearSite,
@@ -96,11 +97,36 @@ def compute_thermal_decay(
 class ShearWinRerankService:
     """Filters half-open [start, end) shear warnings and reranks by thermal decay."""
 
-    def __init__(self, config: ShearWinConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: ShearWinConfig | None = None,
+        cache_capacity: int = DEFAULT_CACHE_CAPACITY,
+    ) -> None:
         self.config = config or ShearWinConfig()
         self.active_config_hash = "bootstrap"
         self.invalidation_count = 0
-        self._cache: dict[str, ShearRerankResult] = {}
+        self._cache: BoundedLruCache[str, ShearRerankResult] = BoundedLruCache(cache_capacity)
+        # Interval merging is pure over the raw warning payload; memoize it so
+        # replayed requests with identical warnings skip re-parsing timestamps.
+        self._interval_cache: BoundedLruCache[str, tuple[tuple[UtcHalfOpenInterval, ...], float, tuple[str, ...]]] = (
+            BoundedLruCache(cache_capacity)
+        )
+
+    @property
+    def cache_stats(self) -> dict[str, Any]:
+        return self._cache.stats()
+
+    def _merge_cached(
+        self,
+        warnings: tuple[dict[str, Any], ...] | list[dict[str, Any]],
+    ) -> tuple[tuple[UtcHalfOpenInterval, ...], float, tuple[str, ...]]:
+        key = json.dumps(warnings, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        cached = self._interval_cache.get(key)
+        if cached is not None:
+            return cached
+        merged = merge_half_open_intervals(warnings)
+        self._interval_cache.set(key, merged)
+        return merged
 
     def update_config(self, config: ShearWinConfig, config_hash: str) -> int:
         self.config = config
@@ -109,6 +135,7 @@ class ShearWinRerankService:
     def invalidate_cache(self, new_config_hash: str) -> int:
         cleared = len(self._cache)
         self._cache.clear()
+        self._interval_cache.clear()
         self.active_config_hash = new_config_hash
         self.invalidation_count += 1
         return cleared
@@ -145,21 +172,22 @@ class ShearWinRerankService:
         eff_hash = config_hash or self.active_config_hash
         launch_epoch, canon_launch_utc = parse_utc_epoch(launch_time_utc)
         key = self._cache_key(candidates, canon_launch_utc, eff_hash)
-        if use_cache and eff_hash == self.active_config_hash and key in self._cache:
-            cached = self._cache[key]
-            return ShearRerankResult(
-                launch_time_utc=cached.launch_time_utc,
-                config_hash=cached.config_hash,
-                final_slots=cached.final_slots,
-                excluded_sites=cached.excluded_sites,
-                cache_hit=True,
-            )
+        if use_cache and eff_hash == self.active_config_hash:
+            cached = self._cache.get(key)
+            if cached is not None:
+                return ShearRerankResult(
+                    launch_time_utc=cached.launch_time_utc,
+                    config_hash=cached.config_hash,
+                    final_slots=cached.final_slots,
+                    excluded_sites=cached.excluded_sites,
+                    cache_hit=True,
+                )
 
         accepted_raw: list[tuple[float, DiversifiedCandidate, float, float, str, tuple[str, ...]]] = []
         excluded: list[ExcludedShearSite] = []
 
         for cand in candidates:
-            merged_ivs, total_shear_sec, interval_notes = merge_half_open_intervals(cand.shear_warnings)
+            merged_ivs, total_shear_sec, interval_notes = self._merge_cached(list(cand.shear_warnings))
             in_shear = any(iv.contains(launch_epoch) for iv in merged_ivs)
             peak_src = cand.thermal_peak_utc or canon_launch_utc
             peak_epoch, canon_peak = parse_utc_epoch(peak_src)
@@ -222,5 +250,5 @@ class ShearWinRerankService:
         )
         if use_cache:
             self.active_config_hash = eff_hash
-            self._cache[key] = result
+            self._cache.set(key, result)
         return result

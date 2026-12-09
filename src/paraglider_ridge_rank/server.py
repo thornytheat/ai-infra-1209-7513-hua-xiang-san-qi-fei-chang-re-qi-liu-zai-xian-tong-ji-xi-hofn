@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 
 from paraglider_ridge_rank.pilot_ctx_prep import PilotInputError
 from paraglider_ridge_rank.pipeline import RidgeDispatchPipeline
-from paraglider_ridge_rank.ridge_wal_db import OptimisticLockError, PolicyNotFoundError
+from paraglider_ridge_rank.ridge_wal_db import OptimisticLockError, PolicyNotFoundError, StaleDispatchError
 
 RouteHandler = Callable[[RidgeDispatchPipeline, dict[str, Any]], tuple[int, dict[str, Any]]]
 
@@ -212,6 +212,31 @@ def _handle_pipeline_rerank(pipe: RidgeDispatchPipeline, body: dict[str, Any]) -
     return HTTPStatus.OK, _ok_envelope(res)
 
 
+def _handle_pipeline_mixed_batch(pipe: RidgeDispatchPipeline, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    _require_fields(body, ("pilots", "sites", "pilot_assignments"))
+    pilots = body["pilots"]
+    sites = body["sites"]
+    assignments = body["pilot_assignments"]
+    if not isinstance(pilots, list) or not pilots:
+        raise ValueError("pilots must be a non-empty JSON array")
+    if not isinstance(sites, list):
+        raise ValueError("sites must be a JSON array")
+    if not isinstance(assignments, list) or len(assignments) != len(sites):
+        raise ValueError("pilot_assignments must be an array matching sites length")
+    mask = body.get("valid_mask")
+    if mask is not None and (not isinstance(mask, list) or len(mask) != len(sites)):
+        raise ValueError("valid_mask must be an array matching sites length")
+    persist = bool(body.get("persist_journal", True))
+    res = pipe.run_mixed_batch(
+        pilot_requests=pilots,
+        sites=sites,
+        pilot_assignments=assignments,
+        valid_mask=mask,
+        persist_journal=persist,
+    )
+    return HTTPStatus.OK, _ok_envelope(res)
+
+
 ROUTE_TABLE: dict[tuple[str, str], RouteHandler] = {
     ("GET", "/healthz"): _handle_healthz,
     ("GET", "/routes"): _handle_routes,
@@ -229,6 +254,7 @@ ROUTE_TABLE: dict[tuple[str, str], RouteHandler] = {
     ("POST", "/api/journal/export"): _handle_journal_export,
     ("POST", "/api/eval/metrics"): _handle_eval_metrics,
     ("POST", "/api/pipeline/rerank"): _handle_pipeline_rerank,
+    ("POST", "/api/pipeline/mixed-batch"): _handle_pipeline_mixed_batch,
 }
 
 
@@ -278,6 +304,8 @@ class RidgeRequestHandler(BaseHTTPRequestHandler):
             body = self._read_json_body() if method == "POST" else {}
             status_code, payload = handler(self.pipeline, body)
             self._send_json(status_code, payload)
+        except StaleDispatchError as exc:
+            self._send_json(HTTPStatus.CONFLICT, _err_envelope(exc.reason_code, str(exc)))
         except OptimisticLockError as exc:
             self._send_json(HTTPStatus.CONFLICT, _err_envelope(exc.reason_code, str(exc)))
         except PolicyNotFoundError as exc:
